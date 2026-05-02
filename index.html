@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DropSpace</title>
+    <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;600&display=swap" rel="stylesheet">
+    <style>
+        body { font-family: 'Montserrat', sans-serif; background: #080808; color: #fff; margin: 0; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
+        .card { background: #111; padding: 30px; border-radius: 24px; border: 1px solid #222; width: 90%; max-width: 400px; box-shadow: 0 20px 40px rgba(0,0,0,0.6); }
+        h1 { font-weight: 600; letter-spacing: 3px; font-size: 22px; text-align: center; margin-bottom: 25px; color: #fff; }
+        input, button { width: 100%; padding: 16px; margin-top: 10px; border-radius: 12px; border: none; font-family: 'Montserrat'; font-size: 14px; box-sizing: border-box; }
+        input { background: #1a1a1a; color: #fff; border: 1px solid #333; text-align: center; letter-spacing: 2px;}
+        input:focus { border-color: #555; outline: none; }
+        button { background: #fff; color: #000; font-weight: 600; cursor: pointer; transition: 0.3s; margin-top: 15px;}
+        button:disabled { background: #333; color: #666; cursor: not-allowed; }
+        .progress-container { width: 100%; background: #222; height: 6px; border-radius: 3px; margin-top: 20px; display: none; overflow: hidden; }
+        .progress-bar { width: 0%; height: 100%; background: #00ff88; box-shadow: 0 0 10px #00ff88; }
+        #status { font-size: 12px; color: #888; text-align: center; margin-top: 20px; line-height: 1.5; }
+    </style>
+</head>
+<body>
+
+<div class="card">
+    <h1>DROPSPACE</h1>
+    <div id="setup">
+        <input type="text" id="roomCode" placeholder="КОД КОМНАТЫ">
+        <button onclick="initConnection()">Войти в сеть</button>
+    </div>
+    
+    <div id="transfer" style="display:none;">
+        <input type="file" id="fileInput">
+        <button id="sendBtn" onclick="sendFile()" disabled>Отправить файл</button>
+        <div class="progress-container" id="pContainer"><div class="progress-bar" id="pBar"></div></div>
+        <div id="status">Ожидание участника...</div>
+    </div>
+</div>
+
+<script>
+    let ws, pc, dataChannel;
+    const config = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
+
+    function initConnection() {
+        const code = document.getElementById('roomCode').value;
+        if (!code) return alert("Введите код!");
+
+        document.getElementById('setup').style.display = 'none';
+        document.getElementById('transfer').style.display = 'block';
+
+        // АВТОМАТИЧЕСКОЕ ПОДКЛЮЧЕНИЕ: Скрипт сам берет текущую ссылку сайта
+        const protocol = location.protocol === 'https:' ? 'wss://' : 'ws://';
+        const wsUrl = protocol + location.host;
+        ws = new WebSocket(`${wsUrl}/ws/${code}`);
+
+        ws.onmessage = async (e) => {
+            const msg = JSON.parse(e.data);
+            if (msg.type === "peer_joined") {
+                startWebRTC(true);
+            } else if (msg.offer) {
+                if (!pc) startWebRTC(false);
+                await pc.setRemoteDescription(new RTCSessionDescription(msg.offer));
+                const answer = await pc.createAnswer();
+                await pc.setLocalDescription(answer);
+                ws.send(JSON.stringify({ answer }));
+            } else if (msg.answer) {
+                await pc.setRemoteDescription(new RTCSessionDescription(msg.answer));
+            } else if (msg.candidate) {
+                await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+            }
+        };
+    }
+
+    function startWebRTC(isInitiator) {
+        pc = new RTCPeerConnection(config);
+        pc.onicecandidate = (e) => e.candidate && ws.send(JSON.stringify({ candidate: e.candidate }));
+
+        if (isInitiator) {
+            dataChannel = pc.createDataChannel("fileTransfer");
+            setupChannel();
+            pc.createOffer().then(offer => {
+                pc.setLocalDescription(offer);
+                ws.send(JSON.stringify({ offer }));
+            });
+        } else {
+            pc.ondatachannel = (e) => {
+                dataChannel = e.channel;
+                setupChannel();
+            };
+        }
+    }
+
+    function setupChannel() {
+        dataChannel.binaryType = "arraybuffer";
+        let receivedBuffer = [];
+        let receivedSize = 0;
+        let meta = null;
+
+        dataChannel.onopen = () => {
+            document.getElementById('status').innerText = "Соединение защищено и установлено!";
+            document.getElementById('sendBtn').disabled = false;
+        };
+
+        dataChannel.onmessage = (e) => {
+            if (typeof e.data === 'string') {
+                meta = JSON.parse(e.data);
+                receivedBuffer = [];
+                receivedSize = 0;
+                document.getElementById('pContainer').style.display = 'block';
+            } else {
+                receivedBuffer.push(e.data);
+                receivedSize += e.data.byteLength;
+                document.getElementById('pBar').style.width = (receivedSize / meta.size * 100) + "%";
+                if (receivedSize >= meta.size) {
+                    const blob = new Blob(receivedBuffer);
+                    const a = document.createElement('a');
+                    a.href = URL.createObjectURL(blob);
+                    a.download = meta.name;
+                    a.click();
+                    document.getElementById('status').innerText = "Файл принят!";
+                }
+            }
+        };
+    }
+
+    async function sendFile() {
+        const file = document.getElementById('fileInput').files[0];
+        if (!file || !dataChannel) return;
+
+        dataChannel.send(JSON.stringify({ name: file.name, size: file.size }));
+        const reader = file.stream().getReader();
+        let offset = 0;
+        document.getElementById('pContainer').style.display = 'block';
+        document.getElementById('sendBtn').disabled = true;
+
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            while (dataChannel.bufferedAmount > 1024 * 1024 * 16) {
+                await new Promise(r => setTimeout(r, 100));
+            }
+            dataChannel.send(value);
+            offset += value.byteLength;
+            document.getElementById('pBar').style.width = (offset / file.size * 100) + "%";
+            document.getElementById('status').innerText = `Отправка: ${Math.round(offset/1024/1024)} MB`;
+        }
+        document.getElementById('status').innerText = "Успешно отправлено!";
+        document.getElementById('sendBtn').disabled = false;
+    }
+</script>
+</body>
+</html>
